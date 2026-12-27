@@ -31,7 +31,7 @@
 #define MAX_PENDING_PACKET_SIZE 2048
 #define SEND_WAIT_MS 100                    // how long a refused datagram waits for room in the send buffer
 #define SEND_QUEUE_BYTES (4 * 1024 * 1024) // refused datagrams the mux holds at once
-#define SEND_CHECK_RESERVE (64 * 1024)     // keep room for STUN when data backs up
+#define SEND_CHECK_BYTES (512 * 1024)      // the share of it for STUN, data gets the rest
 #define SEND_FLUSH_LIMIT 64                // includes expired datagrams and failed sends
 #define SEND_DRAIN_LIMIT 4                 // what a sender handles after queueing, counted the same way
 #define MAX_NOTIFICATIONS_PER_TICK 64
@@ -127,8 +127,9 @@ typedef struct registry_impl {
 	mutex_t send_mutex;
 #ifdef __linux__
 	atomic_bool draining;
-	// Producers only append under send_mutex. Only the mux thread removes heads while running.
+	// Under send_mutex
 	send_queue_t checks, data;
+	bool data_turn; // whether data goes next when both wait
 	_Atomic(timestamp_t) send_deadline; // earliest head deadline for poll, zero when empty
 	// Set when the buffer refuses a datagram and cleared once poll reports room, so senders only
 	// help drain the queues while the buffer can take more
@@ -1275,8 +1276,8 @@ static bool mux_queue_datagram(registry_impl_t *impl, const char *data, size_t s
 	if (impl->wake_fd < 0 || size > SEND_QUEUE_BYTES - sizeof(queued_datagram_t))
 		return false;
 	size_t bytes = sizeof(queued_datagram_t) + size;
-	if (impl->checks.bytes + impl->data.bytes + bytes > SEND_QUEUE_BYTES ||
-	    (!check && impl->data.bytes + bytes > SEND_QUEUE_BYTES - SEND_CHECK_RESERVE))
+	send_queue_t *queue = check ? &impl->checks : &impl->data;
+	if (queue->bytes + bytes > (check ? SEND_CHECK_BYTES : SEND_QUEUE_BYTES - SEND_CHECK_BYTES))
 		return false;
 	queued_datagram_t *datagram = malloc(bytes);
 	if (!datagram)
@@ -1288,7 +1289,6 @@ static bool mux_queue_datagram(registry_impl_t *impl, const char *data, size_t s
 	memcpy(datagram->data, data, size);
 
 	bool started = !impl->checks.head && !impl->data.head;
-	send_queue_t *queue = check ? &impl->checks : &impl->data;
 	datagram->next = NULL;
 	if (queue->tail)
 		queue->tail->next = datagram;
@@ -1304,9 +1304,9 @@ static bool mux_queue_datagram(registry_impl_t *impl, const char *data, size_t s
 	return true;
 }
 
-// Requires send_mutex. Drops the oldest head if it waited too long, or else sends the first check, or
-// the first data when no check waits. A head is only unlinked once sent, under the lock, so nobody sends
-// it twice or overtakes it. Returns 1 after a step, 0 when there is none to take, -1 when the buffer is full.
+// Requires send_mutex. Drops the oldest head if it waited too long, or else sends the head of either queue
+// in turn. A head is only unlinked once sent, under the lock, so nobody sends it twice or overtakes it.
+// Returns 1 after a step, 0 when there is none to take, -1 when the buffer is full.
 static int mux_drain_step(registry_impl_t *impl, bool writable, int *dropped) {
 	send_queue_t *queue = mux_oldest_queue(impl);
 	if (!queue->head)
@@ -1316,8 +1316,8 @@ static int mux_drain_step(registry_impl_t *impl, bool writable, int *dropped) {
 	} else {
 		if (!writable)
 			return 0;
-		if (impl->checks.head)
-			queue = &impl->checks;
+		bool check = impl->checks.head && !(impl->data_turn && impl->data.head);
+		queue = check ? &impl->checks : &impl->data;
 		queued_datagram_t *datagram = queue->head;
 		if (mux_send_datagram(impl->sock, datagram->data, datagram->size, &datagram->to,
 		                      datagram->ds) < 0) {
@@ -1328,6 +1328,7 @@ static int mux_drain_step(registry_impl_t *impl, bool writable, int *dropped) {
 			}
 			JLOG_WARN("Send failed, errno=%d", err);
 		}
+		impl->data_turn = check;
 	}
 	mux_pop_datagram(queue);
 	queued_datagram_t *oldest = mux_oldest_queue(impl)->head;

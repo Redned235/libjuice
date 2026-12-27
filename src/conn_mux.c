@@ -92,6 +92,11 @@ typedef struct registry_impl {
 	map_entry_t *map;
 	int map_size;
 	int map_count;
+	// Binary heap of the ready connections by next_timestamp, so waking up does not cost a visit to
+	// every agent under the registry lock
+	struct conn_impl **timers;
+	int timers_size;
+	int timers_count;
 	juice_cb_mux_incoming_t cb_mux_incoming;
 	juice_cb_mux_pending_t cb_mux_pending;
 	void *mux_pending_user_ptr;
@@ -121,7 +126,9 @@ typedef struct registry_impl {
 
 typedef struct conn_impl {
 	conn_registry_t *registry;
+	juice_agent_t *agent;
 	timestamp_t next_timestamp;
+	int timer_index; // position in the heap of timers, or -1
 	bool finished;
 	int mapped; // source addresses mapped to the agent
 } conn_impl_t;
@@ -193,6 +200,69 @@ static bool is_ready(const juice_agent_t *agent) {
 		return false;
 
 	return true;
+}
+
+static void timer_place(registry_impl_t *impl, conn_impl_t *conn_impl, int i) {
+	impl->timers[i] = conn_impl;
+	conn_impl->timer_index = i;
+}
+
+// Moves the connection at position i to where its next_timestamp belongs
+static void timer_sift(registry_impl_t *impl, int i) {
+	conn_impl_t *conn_impl = impl->timers[i];
+	while (i > 0) {
+		int parent = (i - 1) / 2;
+		if (impl->timers[parent]->next_timestamp <= conn_impl->next_timestamp)
+			break;
+		timer_place(impl, impl->timers[parent], i);
+		i = parent;
+	}
+	while (true) {
+		int child = 2 * i + 1;
+		if (child >= impl->timers_count)
+			break;
+		if (child + 1 < impl->timers_count &&
+		    impl->timers[child + 1]->next_timestamp < impl->timers[child]->next_timestamp)
+			++child;
+		if (conn_impl->next_timestamp <= impl->timers[child]->next_timestamp)
+			break;
+		timer_place(impl, impl->timers[child], i);
+		i = child;
+	}
+	timer_place(impl, conn_impl, i);
+}
+
+// There is always room, as conn_mux_init() makes some for every agent
+static void timer_add(registry_impl_t *impl, conn_impl_t *conn_impl) {
+	assert(conn_impl->timer_index < 0 && impl->timers_count < impl->timers_size);
+	int i = impl->timers_count++;
+	timer_place(impl, conn_impl, i);
+	timer_sift(impl, i);
+}
+
+static void timer_remove(registry_impl_t *impl, conn_impl_t *conn_impl) {
+	int i = conn_impl->timer_index;
+	if (i < 0)
+		return;
+
+	conn_impl->timer_index = -1;
+	conn_impl_t *last = impl->timers[--impl->timers_count];
+	if (last != conn_impl) {
+		timer_place(impl, last, i);
+		timer_sift(impl, i);
+	}
+}
+
+static void set_next_timestamp(conn_impl_t *conn_impl, timestamp_t timestamp) {
+	conn_impl->next_timestamp = timestamp;
+	// It has no timer while it updates, and the update adds it back after
+	if (conn_impl->timer_index >= 0)
+		timer_sift(conn_impl->registry->impl, conn_impl->timer_index);
+}
+
+static void finish(conn_impl_t *conn_impl) {
+	conn_impl->finished = true;
+	timer_remove(conn_impl->registry->impl, conn_impl);
 }
 
 static map_entry_t *find_map_entry(registry_impl_t *impl, const addr_record_t *record,
@@ -608,6 +678,7 @@ void conn_mux_registry_cleanup(conn_registry_t *registry) {
 	mutex_destroy(&registry_impl->send_mutex);
 	closesocket(registry_impl->sock);
 	free(registry_impl->map);
+	free(registry_impl->timers);
 	free(registry->impl);
 	registry->impl = NULL;
 }
@@ -621,14 +692,9 @@ int conn_mux_prepare(conn_registry_t *registry, struct pollfd *pfd, timestamp_t 
 	pfd->fd = registry_impl->sock;
 	pfd->events = POLLIN;
 
-	for (int i = 0; i < registry->agents_size; ++i) {
-		juice_agent_t *agent = registry->agents[i];
-		if (is_ready(agent)) {
-			conn_impl_t *conn_impl = agent->conn_impl;
-			if (*next_timestamp > conn_impl->next_timestamp)
-				*next_timestamp = conn_impl->next_timestamp;
-		}
-	}
+	if (registry_impl->timers_count > 0 &&
+	    *next_timestamp > registry_impl->timers[0]->next_timestamp)
+		*next_timestamp = registry_impl->timers[0]->next_timestamp;
 
 	int count = registry->agents_count;
 	registry_impl_t *impl = registry->impl;
@@ -799,10 +865,10 @@ static void process_datagram(conn_registry_t *registry, char *data, size_t size,
     conn_impl_t *conn_impl = agent->conn_impl;
     if (agent_conn_recv(agent, data, size, src) != 0) {
         JLOG_WARN("Agent receive failed");
-        conn_impl->finished = true;
+        finish(conn_impl);
         return;
     }
-    conn_impl->next_timestamp = current_timestamp();
+    set_next_timestamp(conn_impl, current_timestamp());
 }
 
 int conn_mux_process(conn_registry_t *registry, struct pollfd *pfd) {
@@ -825,8 +891,8 @@ int conn_mux_process(conn_registry_t *registry, struct pollfd *pfd) {
 		if (is_ready(agent) && map_source(registry, &request->src, relay, agent, now)) {
 			conn_impl_t *connection = agent->conn_impl;
 			if (agent_conn_recv(agent, request->data, request->size, &request->src) != 0)
-				connection->finished = true;
-			connection->next_timestamp = current_timestamp();
+				finish(connection);
+			set_next_timestamp(connection, current_timestamp());
 		}
 		remove_pending(impl, request);
 	}
@@ -867,17 +933,19 @@ int conn_mux_process(conn_registry_t *registry, struct pollfd *pfd) {
 		}
 	}
 
-	for (int i = 0; i < registry->agents_size; ++i) {
-		juice_agent_t *agent = registry->agents[i];
-		if (is_ready(agent)) {
-			conn_impl_t *conn_impl = agent->conn_impl;
-			if (conn_impl->next_timestamp <= current_timestamp()) {
-				if (agent_conn_update(agent, &conn_impl->next_timestamp) != 0) {
-					JLOG_WARN("Agent update failed");
-					conn_impl->finished = true;
-					continue;
-				}
-			}
+	timestamp_t due = current_timestamp();
+	while (impl->timers_count > 0 && impl->timers[0]->next_timestamp <= due) {
+		conn_impl_t *conn_impl = impl->timers[0];
+		timer_remove(impl, conn_impl);
+		if (agent_conn_update(conn_impl->agent, &conn_impl->next_timestamp) != 0) {
+			JLOG_WARN("Agent update failed");
+			conn_impl->finished = true;
+		}
+		if (!conn_impl->finished) {
+			// Each connection updates at most once per pass
+			if (conn_impl->next_timestamp <= due)
+				conn_impl->next_timestamp = due + 1;
+			timer_add(impl, conn_impl);
 		}
 	}
 
@@ -913,7 +981,7 @@ void conn_mux_fail(conn_registry_t *registry) {
 		if (is_ready(agent)) {
 			conn_impl_t *conn_impl = agent->conn_impl;
 			agent_conn_fail(agent);
-			conn_impl->finished = true;
+			finish(conn_impl);
 		}
 	}
 }
@@ -956,8 +1024,27 @@ int conn_mux_init(juice_agent_t *agent, conn_registry_t *registry, udp_socket_co
 		return -1;
 	}
 
+	// Room for every agent, including this one which is not counted yet
+	registry_impl_t *registry_impl = registry->impl;
+	if (registry_impl->timers_size <= registry->agents_count) {
+		int new_size = registry->agents_size > registry->agents_count ? registry->agents_size
+		                                                             : registry->agents_count + 1;
+		conn_impl_t **new_timers =
+		    realloc(registry_impl->timers, new_size * sizeof(conn_impl_t *));
+		if (!new_timers) {
+			JLOG_FATAL("Memory allocation failed for timers");
+			free(conn_impl);
+			return -1;
+		}
+		registry_impl->timers = new_timers;
+		registry_impl->timers_size = new_size;
+	}
+
 	conn_impl->registry = registry;
+	conn_impl->agent = agent;
+	conn_impl->timer_index = -1;
 	agent->conn_impl = conn_impl;
+	timer_add(registry_impl, conn_impl);
 	return 0;
 }
 
@@ -968,6 +1055,7 @@ void conn_mux_cleanup(juice_agent_t *agent) {
 	mutex_lock(&registry->mutex);
 	registry_impl_t *registry_impl = registry->impl;
 	remove_map_entries(registry_impl, agent);
+	timer_remove(registry_impl, conn_impl);
 	pending_request_t *request = registry_impl->pending_head;
 	while (request) {
 		pending_request_t *next = request->next;
@@ -1016,7 +1104,7 @@ int conn_mux_interrupt(juice_agent_t *agent) {
 	conn_registry_t *registry = conn_impl->registry;
 
 	mutex_lock(&registry->mutex);
-	conn_impl->next_timestamp = current_timestamp();
+	set_next_timestamp(conn_impl, current_timestamp());
 	mutex_unlock(&registry->mutex);
 
 	return conn_mux_interrupt_registry(registry);

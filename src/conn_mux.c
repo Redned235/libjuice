@@ -92,6 +92,7 @@ typedef struct registry_impl {
 	map_entry_t *map;
 	int map_size;
 	int map_count;
+	int map_used; // full and deleted entries, as both make lookups probe further
 	// Binary heap of the ready connections by next_timestamp, so waking up does not cost a visit to
 	// every agent under the registry lock
 	struct conn_impl **timers;
@@ -270,11 +271,12 @@ static map_entry_t *find_map_entry(registry_impl_t *impl, const addr_record_t *r
 static int insert_map_entry(registry_impl_t *impl, const addr_record_t *record,
                             juice_agent_t *agent);
 static int remove_map_entries(registry_impl_t *impl, juice_agent_t *agent);
-static int grow_map(registry_impl_t *impl, int new_size);
+static int rebuild_map(registry_impl_t *impl, int new_size);
 
 static map_entry_t *find_map_entry(registry_impl_t *impl, const addr_record_t *record,
                                    bool allow_deleted) {
-	unsigned long key = addr_record_hash(record, false) % impl->map_size;
+	// Hash the port too, as a relay or a NAT brings many clients from the same address
+	unsigned long key = addr_record_hash(record, true) % impl->map_size;
 	unsigned long pos = key;
 	while (true) {
 		map_entry_t *entry = impl->map + pos;
@@ -295,15 +297,24 @@ static map_entry_t *find_map_entry(registry_impl_t *impl, const addr_record_t *r
 static int insert_map_entry(registry_impl_t *impl, const addr_record_t *record,
                             juice_agent_t *agent) {
 
-	map_entry_t *entry = find_map_entry(impl, record, true); // allow deleted
-	if (!entry || (entry->type != MAP_ENTRY_TYPE_FULL && impl->map_count * 2 >= impl->map_size)) {
-		if (grow_map(impl, impl->map_size * 2) != 0)
+	map_entry_t *entry = find_map_entry(impl, record, false);
+	if (!entry || entry->type != MAP_ENTRY_TYPE_FULL) {
+		// Deleted entries never turn back into empty ones by themselves - without any empty ones left,
+		// looking up an unknown address would probe the whole map
+		bool full = impl->map_count * 2 >= impl->map_size;
+		if (full || impl->map_used * 4 >= impl->map_size * 3) {
+			if (rebuild_map(impl, full ? impl->map_size * 2 : impl->map_size) != 0)
+				return -1;
+		}
+		entry = find_map_entry(impl, record, true); // allow deleted
+		if (!entry)
 			return -1;
-		return insert_map_entry(impl, record, agent);
 	}
 
 	if (entry->type != MAP_ENTRY_TYPE_FULL)
 		++impl->map_count;
+	if (entry->type == MAP_ENTRY_TYPE_EMPTY)
+		++impl->map_used;
 
 	entry->type = MAP_ENTRY_TYPE_FULL;
 	entry->agent = agent;
@@ -331,11 +342,9 @@ static int remove_map_entries(registry_impl_t *impl, juice_agent_t *agent) {
 	return 0;
 }
 
-static int grow_map(registry_impl_t *impl, int new_size) {
-	if (new_size <= impl->map_size)
-		return 0;
-
-	JLOG_DEBUG("Growing map, new_size=%d", new_size);
+// Also drops the deleted entries
+static int rebuild_map(registry_impl_t *impl, int new_size) {
+	JLOG_DEBUG("Rebuilding map, new_size=%d", new_size);
 
 	map_entry_t *new_map = calloc(1, new_size * sizeof(map_entry_t));
 	if (!new_map) {
@@ -348,6 +357,7 @@ static int grow_map(registry_impl_t *impl, int new_size) {
 	impl->map = new_map;
 	impl->map_size = new_size;
 	impl->map_count = 0;
+	impl->map_used = 0;
 
 	for (int i = 0; i < old_size; ++i) {
 		map_entry_t *old_entry = old_map + i;

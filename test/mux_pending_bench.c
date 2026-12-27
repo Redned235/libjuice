@@ -33,13 +33,13 @@ int main(void) {
             defer_request(&impl, &src, local, "remote", "a", 1);
         }
         while (impl.notifications < n) dispatch_pending(&registry);
-        struct pollfd pfd = {0};
+        struct pollfd pfd[2] = {{0}}; // the socket, then the send queue's eventfd
         timestamp_t next;
         const unsigned iterations = 20000;
         double start = nanoseconds();
         for (unsigned i = 0; i < iterations; ++i) {
-            conn_mux_prepare(&registry, &pfd, &next);
-            conn_mux_process(&registry, &pfd);
+            conn_mux_prepare(&registry, pfd, &next);
+            conn_mux_process(&registry, pfd);
         }
         double elapsed = nanoseconds() - start;
         printf("pending=%u bytes_per_request=%zu native_request_bytes=%zu ns_per_empty_iteration=%.1f\n",

@@ -19,9 +19,21 @@
 #include <assert.h>
 #include <string.h>
 
+#ifdef __linux__
+#include <sys/eventfd.h>
+#include <sys/uio.h>
+#include <stdatomic.h>
+#include <unistd.h>
+#endif
+
 #define BUFFER_SIZE 4096
 #define INITIAL_MAP_SIZE 16
 #define MAX_PENDING_PACKET_SIZE 2048
+#define SEND_WAIT_MS 100                    // how long a refused datagram waits for room in the send buffer
+#define SEND_QUEUE_BYTES (4 * 1024 * 1024) // refused datagrams the mux holds at once
+#define SEND_CHECK_RESERVE (64 * 1024)     // keep room for STUN when data backs up
+#define SEND_FLUSH_LIMIT 64                // includes expired datagrams and failed sends
+#define SEND_DRAIN_LIMIT 4                 // what a sender handles after queueing, counted the same way
 #define MAX_NOTIFICATIONS_PER_TICK 64
 #define ICE_CHARACTERS "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 #define MAX_ADMISSION_CONTEXT 1024
@@ -81,6 +93,31 @@ typedef struct map_entry {
 	addr_record_t record;
 } map_entry_t;
 
+#ifdef __linux__
+typedef struct queued_datagram {
+	struct queued_datagram *next;
+	addr_record_t to;
+	timestamp_t deadline;
+	int ds;
+	size_t size;
+	char data[];
+} queued_datagram_t;
+
+typedef struct send_queue {
+	queued_datagram_t *head, *tail;
+	size_t bytes;
+} send_queue_t;
+
+static void mux_pop_datagram(send_queue_t *queue) {
+	queued_datagram_t *datagram = queue->head;
+	queue->head = datagram->next;
+	if (!queue->head)
+		queue->tail = NULL;
+	queue->bytes -= sizeof(*datagram) + datagram->size;
+	free(datagram);
+}
+#endif
+
 typedef struct registry_impl {
 	int conn_mux_registries_index;
 	uint16_t port;
@@ -88,10 +125,27 @@ typedef struct registry_impl {
 	thread_t thread;
 	socket_t sock;
 	mutex_t send_mutex;
+#ifdef __linux__
+	atomic_bool draining;
+	// Producers only append under send_mutex. Only the mux thread removes heads while running.
+	send_queue_t checks, data;
+	_Atomic(timestamp_t) send_deadline; // earliest head deadline for poll, zero when empty
+	// Set when the buffer refuses a datagram and cleared once poll reports room, so senders only
+	// help drain the queues while the buffer can take more
+	atomic_bool send_full;
+	int wake_fd;
+#else
 	int send_ds;
+#endif
 	map_entry_t *map;
 	int map_size;
 	int map_count;
+	int map_used; // full and deleted entries, as both make lookups probe further
+	// Binary heap of the ready connections by next_timestamp, so waking up does not cost a visit to
+	// every agent under the registry lock
+	struct conn_impl **timers;
+	int timers_size;
+	int timers_count;
 	juice_cb_mux_incoming_t cb_mux_incoming;
 	juice_cb_mux_pending_t cb_mux_pending;
 	void *mux_pending_user_ptr;
@@ -121,7 +175,9 @@ typedef struct registry_impl {
 
 typedef struct conn_impl {
 	conn_registry_t *registry;
+	juice_agent_t *agent;
 	timestamp_t next_timestamp;
+	int timer_index; // position in the heap of timers, or -1
 	bool finished;
 	int mapped; // source addresses mapped to the agent
 } conn_impl_t;
@@ -195,16 +251,80 @@ static bool is_ready(const juice_agent_t *agent) {
 	return true;
 }
 
+static void timer_place(registry_impl_t *impl, conn_impl_t *conn_impl, int i) {
+	impl->timers[i] = conn_impl;
+	conn_impl->timer_index = i;
+}
+
+// Moves the connection at position i to where its next_timestamp belongs
+static void timer_sift(registry_impl_t *impl, int i) {
+	conn_impl_t *conn_impl = impl->timers[i];
+	while (i > 0) {
+		int parent = (i - 1) / 2;
+		if (impl->timers[parent]->next_timestamp <= conn_impl->next_timestamp)
+			break;
+		timer_place(impl, impl->timers[parent], i);
+		i = parent;
+	}
+	while (true) {
+		int child = 2 * i + 1;
+		if (child >= impl->timers_count)
+			break;
+		if (child + 1 < impl->timers_count &&
+		    impl->timers[child + 1]->next_timestamp < impl->timers[child]->next_timestamp)
+			++child;
+		if (conn_impl->next_timestamp <= impl->timers[child]->next_timestamp)
+			break;
+		timer_place(impl, impl->timers[child], i);
+		i = child;
+	}
+	timer_place(impl, conn_impl, i);
+}
+
+// There is always room, as conn_mux_init() makes some for every agent
+static void timer_add(registry_impl_t *impl, conn_impl_t *conn_impl) {
+	assert(conn_impl->timer_index < 0 && impl->timers_count < impl->timers_size);
+	int i = impl->timers_count++;
+	timer_place(impl, conn_impl, i);
+	timer_sift(impl, i);
+}
+
+static void timer_remove(registry_impl_t *impl, conn_impl_t *conn_impl) {
+	int i = conn_impl->timer_index;
+	if (i < 0)
+		return;
+
+	conn_impl->timer_index = -1;
+	conn_impl_t *last = impl->timers[--impl->timers_count];
+	if (last != conn_impl) {
+		timer_place(impl, last, i);
+		timer_sift(impl, i);
+	}
+}
+
+static void set_next_timestamp(conn_impl_t *conn_impl, timestamp_t timestamp) {
+	conn_impl->next_timestamp = timestamp;
+	// It has no timer while it updates, and the update adds it back after
+	if (conn_impl->timer_index >= 0)
+		timer_sift(conn_impl->registry->impl, conn_impl->timer_index);
+}
+
+static void finish(conn_impl_t *conn_impl) {
+	conn_impl->finished = true;
+	timer_remove(conn_impl->registry->impl, conn_impl);
+}
+
 static map_entry_t *find_map_entry(registry_impl_t *impl, const addr_record_t *record,
                                    bool allow_deleted);
 static int insert_map_entry(registry_impl_t *impl, const addr_record_t *record,
                             juice_agent_t *agent);
 static int remove_map_entries(registry_impl_t *impl, juice_agent_t *agent);
-static int grow_map(registry_impl_t *impl, int new_size);
+static int rebuild_map(registry_impl_t *impl, int new_size);
 
 static map_entry_t *find_map_entry(registry_impl_t *impl, const addr_record_t *record,
                                    bool allow_deleted) {
-	unsigned long key = addr_record_hash(record, false) % impl->map_size;
+	// Hash the port too, as a relay or a NAT brings many clients from the same address
+	unsigned long key = addr_record_hash(record, true) % impl->map_size;
 	unsigned long pos = key;
 	while (true) {
 		map_entry_t *entry = impl->map + pos;
@@ -225,15 +345,24 @@ static map_entry_t *find_map_entry(registry_impl_t *impl, const addr_record_t *r
 static int insert_map_entry(registry_impl_t *impl, const addr_record_t *record,
                             juice_agent_t *agent) {
 
-	map_entry_t *entry = find_map_entry(impl, record, true); // allow deleted
-	if (!entry || (entry->type != MAP_ENTRY_TYPE_FULL && impl->map_count * 2 >= impl->map_size)) {
-		if (grow_map(impl, impl->map_size * 2) != 0)
+	map_entry_t *entry = find_map_entry(impl, record, false);
+	if (!entry || entry->type != MAP_ENTRY_TYPE_FULL) {
+		// Deleted entries never turn back into empty ones by themselves - without any empty ones left,
+		// looking up an unknown address would probe the whole map
+		bool full = impl->map_count * 2 >= impl->map_size;
+		if (full || impl->map_used * 4 >= impl->map_size * 3) {
+			if (rebuild_map(impl, full ? impl->map_size * 2 : impl->map_size) != 0)
+				return -1;
+		}
+		entry = find_map_entry(impl, record, true); // allow deleted
+		if (!entry)
 			return -1;
-		return insert_map_entry(impl, record, agent);
 	}
 
 	if (entry->type != MAP_ENTRY_TYPE_FULL)
 		++impl->map_count;
+	if (entry->type == MAP_ENTRY_TYPE_EMPTY)
+		++impl->map_used;
 
 	entry->type = MAP_ENTRY_TYPE_FULL;
 	entry->agent = agent;
@@ -261,11 +390,9 @@ static int remove_map_entries(registry_impl_t *impl, juice_agent_t *agent) {
 	return 0;
 }
 
-static int grow_map(registry_impl_t *impl, int new_size) {
-	if (new_size <= impl->map_size)
-		return 0;
-
-	JLOG_DEBUG("Growing map, new_size=%d", new_size);
+// Also drops the deleted entries
+static int rebuild_map(registry_impl_t *impl, int new_size) {
+	JLOG_DEBUG("Rebuilding map, new_size=%d", new_size);
 
 	map_entry_t *new_map = calloc(1, new_size * sizeof(map_entry_t));
 	if (!new_map) {
@@ -278,6 +405,7 @@ static int grow_map(registry_impl_t *impl, int new_size) {
 	impl->map = new_map;
 	impl->map_size = new_size;
 	impl->map_count = 0;
+	impl->map_used = 0;
 
 	for (int i = 0; i < old_size; ++i) {
 		map_entry_t *old_entry = old_map + i;
@@ -294,6 +422,9 @@ int conn_mux_process(conn_registry_t *registry, struct pollfd *pfd);
 int conn_mux_recv(conn_registry_t *registry, char *buffer, size_t size, addr_record_t *src);
 void conn_mux_fail(conn_registry_t *registry);
 int conn_mux_run(conn_registry_t *registry);
+#ifdef __linux__
+static void mux_flush_queue(registry_impl_t *impl, bool writable);
+#endif
 
 static thread_return_t THREAD_CALL conn_mux_thread_entry(void *arg) {
 	thread_set_name_self("juice mux");
@@ -330,6 +461,21 @@ int conn_mux_registry_init(conn_registry_t *registry, udp_socket_config_t *confi
 
 	registry_impl->port = udp_get_port(registry_impl->sock);
 
+#ifdef __linux__
+	// This one socket receives checks, acknowledgments and data for every peer.
+	// Request more burst capacity only on the mux. The kernel caps it at rmem_max.
+	atomic_init(&registry_impl->draining, false);
+	atomic_init(&registry_impl->send_deadline, 0);
+	atomic_init(&registry_impl->send_full, false);
+	registry_impl->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+	if (registry_impl->wake_fd < 0)
+		JLOG_WARN("Could not create the send queue's eventfd, errno=%d", errno);
+	const int receive_bytes = 8 * 1024 * 1024;
+	if (setsockopt(registry_impl->sock, SOL_SOCKET, SO_RCVBUF, &receive_bytes,
+	               sizeof(receive_bytes)) < 0)
+		JLOG_WARN("Could not enlarge mux receive buffer, errno=%d", sockerrno);
+#endif
+
 	mutex_init(&registry_impl->send_mutex, 0);
 	mutex_init(&registry_impl->callback_mutex, 0);
 	registry->impl = registry_impl;
@@ -352,6 +498,10 @@ int conn_mux_registry_init(conn_registry_t *registry, udp_socket_config_t *confi
 error:
 	mutex_destroy(&registry_impl->callback_mutex);
 	mutex_destroy(&registry_impl->send_mutex);
+#ifdef __linux__
+	if (registry_impl->wake_fd >= 0)
+		close(registry_impl->wake_fd);
+#endif
 	closesocket(registry_impl->sock);
 	free(registry_impl->map);
 	free(registry_impl);
@@ -606,8 +756,17 @@ void conn_mux_registry_cleanup(conn_registry_t *registry) {
 
 	mutex_destroy(&registry_impl->callback_mutex);
 	mutex_destroy(&registry_impl->send_mutex);
+#ifdef __linux__
+	while (registry_impl->checks.head)
+		mux_pop_datagram(&registry_impl->checks);
+	while (registry_impl->data.head)
+		mux_pop_datagram(&registry_impl->data);
+	if (registry_impl->wake_fd >= 0)
+		close(registry_impl->wake_fd);
+#endif
 	closesocket(registry_impl->sock);
 	free(registry_impl->map);
+	free(registry_impl->timers);
 	free(registry->impl);
 	registry->impl = NULL;
 }
@@ -620,15 +779,20 @@ int conn_mux_prepare(conn_registry_t *registry, struct pollfd *pfd, timestamp_t 
 	registry_impl_t *registry_impl = registry->impl;
 	pfd->fd = registry_impl->sock;
 	pfd->events = POLLIN;
-
-	for (int i = 0; i < registry->agents_size; ++i) {
-		juice_agent_t *agent = registry->agents[i];
-		if (is_ready(agent)) {
-			conn_impl_t *conn_impl = agent->conn_impl;
-			if (*next_timestamp > conn_impl->next_timestamp)
-				*next_timestamp = conn_impl->next_timestamp;
-		}
+#ifdef __linux__
+	pfd[1].fd = registry_impl->wake_fd;
+	pfd[1].events = POLLIN;
+	timestamp_t deadline = atomic_load_explicit(&registry_impl->send_deadline, memory_order_acquire);
+	if (deadline) {
+		pfd->events |= POLLOUT;
+		if (*next_timestamp > deadline)
+			*next_timestamp = deadline;
 	}
+#endif
+
+	if (registry_impl->timers_count > 0 &&
+	    *next_timestamp > registry_impl->timers[0]->next_timestamp)
+		*next_timestamp = registry_impl->timers[0]->next_timestamp;
 
 	int count = registry->agents_count;
 	registry_impl_t *impl = registry->impl;
@@ -799,10 +963,10 @@ static void process_datagram(conn_registry_t *registry, char *data, size_t size,
     conn_impl_t *conn_impl = agent->conn_impl;
     if (agent_conn_recv(agent, data, size, src) != 0) {
         JLOG_WARN("Agent receive failed");
-        conn_impl->finished = true;
+        finish(conn_impl);
         return;
     }
-    conn_impl->next_timestamp = current_timestamp();
+    set_next_timestamp(conn_impl, current_timestamp());
 }
 
 int conn_mux_process(conn_registry_t *registry, struct pollfd *pfd) {
@@ -825,8 +989,8 @@ int conn_mux_process(conn_registry_t *registry, struct pollfd *pfd) {
 		if (is_ready(agent) && map_source(registry, &request->src, relay, agent, now)) {
 			conn_impl_t *connection = agent->conn_impl;
 			if (agent_conn_recv(agent, request->data, request->size, &request->src) != 0)
-				connection->finished = true;
-			connection->next_timestamp = current_timestamp();
+				finish(connection);
+			set_next_timestamp(connection, current_timestamp());
 		}
 		remove_pending(impl, request);
 	}
@@ -834,13 +998,20 @@ int conn_mux_process(conn_registry_t *registry, struct pollfd *pfd) {
 	if (pfd->revents & POLLIN) {
 		char buffer[BUFFER_SIZE];
 		addr_record_t src;
-		int left = 1000; // limit to ensure update is run and new agents are processed
+		enum { receive_limit = 1000 };
+		int left = receive_limit; // limit to ensure update is run and new agents are processed
 		int ret;
 		while (left--) {
 			if ((ret = conn_mux_recv(registry, buffer, BUFFER_SIZE, &src)) <= 0) {
 				break;
 			}
 
+#ifdef __linux__
+			// Sustained inbound traffic gets priority over parallel sends.
+			// Serialize sends until the receive loop catches up.
+			if (left == receive_limit - 64)
+				atomic_store_explicit(&impl->draining, true, memory_order_relaxed);
+#endif
 			if (JLOG_DEBUG_ENABLED) {
 				char src_str[ADDR_MAX_STRING_LEN];
 				addr_record_to_string(&src, src_str, ADDR_MAX_STRING_LEN);
@@ -860,6 +1031,10 @@ int conn_mux_process(conn_registry_t *registry, struct pollfd *pfd) {
 			process_datagram(registry, data, size, &src, relayed ? &relay : NULL, now);
 		}
 
+#ifdef __linux__
+		if (ret == 0)
+			atomic_store_explicit(&impl->draining, false, memory_order_relaxed);
+#endif
 		if (ret < 0) {
 			conn_mux_fail(registry);
 			mutex_unlock(&registry->mutex);
@@ -867,21 +1042,31 @@ int conn_mux_process(conn_registry_t *registry, struct pollfd *pfd) {
 		}
 	}
 
-	for (int i = 0; i < registry->agents_size; ++i) {
-		juice_agent_t *agent = registry->agents[i];
-		if (is_ready(agent)) {
-			conn_impl_t *conn_impl = agent->conn_impl;
-			if (conn_impl->next_timestamp <= current_timestamp()) {
-				if (agent_conn_update(agent, &conn_impl->next_timestamp) != 0) {
-					JLOG_WARN("Agent update failed");
-					conn_impl->finished = true;
-					continue;
-				}
-			}
+	timestamp_t due = current_timestamp();
+	while (impl->timers_count > 0 && impl->timers[0]->next_timestamp <= due) {
+		conn_impl_t *conn_impl = impl->timers[0];
+		timer_remove(impl, conn_impl);
+		if (agent_conn_update(conn_impl->agent, &conn_impl->next_timestamp) != 0) {
+			JLOG_WARN("Agent update failed");
+			conn_impl->finished = true;
+		}
+		if (!conn_impl->finished) {
+			// Each connection updates at most once per pass
+			if (conn_impl->next_timestamp <= due)
+				conn_impl->next_timestamp = due + 1;
+			timer_add(impl, conn_impl);
 		}
 	}
 
 	mutex_unlock(&registry->mutex);
+#ifdef __linux__
+	if (pfd[1].revents & POLLIN) {
+		uint64_t count;
+		(void)!read(impl->wake_fd, &count, sizeof(count));
+	}
+	if (atomic_load_explicit(&impl->send_deadline, memory_order_acquire))
+		mux_flush_queue(impl, pfd->revents & POLLOUT);
+#endif
 	dispatch_pending(registry);
 	return 0;
 }
@@ -913,13 +1098,17 @@ void conn_mux_fail(conn_registry_t *registry) {
 		if (is_ready(agent)) {
 			conn_impl_t *conn_impl = agent->conn_impl;
 			agent_conn_fail(agent);
-			conn_impl->finished = true;
+			finish(conn_impl);
 		}
 	}
 }
 
 int conn_mux_run(conn_registry_t *registry) {
+#ifdef __linux__
+	struct pollfd pfd[2]; // the socket, then the send queue's eventfd
+#else
 	struct pollfd pfd[1];
+#endif
 	timestamp_t next_timestamp;
 	while (conn_mux_prepare(registry, pfd, &next_timestamp) > 0) {
 		timediff_t timediff = next_timestamp - current_timestamp();
@@ -927,7 +1116,7 @@ int conn_mux_run(conn_registry_t *registry) {
 			timediff = 0;
 
 		JLOG_VERBOSE("Entering poll for %d ms", (int)timediff);
-		int ret = poll(pfd, 1, (int)timediff);
+		int ret = poll(pfd, sizeof(pfd) / sizeof(pfd[0]), (int)timediff);
 		JLOG_VERBOSE("Leaving poll");
 		if (ret < 0) {
 			if (sockerrno == SEINTR || sockerrno == SEAGAIN) {
@@ -956,8 +1145,27 @@ int conn_mux_init(juice_agent_t *agent, conn_registry_t *registry, udp_socket_co
 		return -1;
 	}
 
+	// Room for every agent, including this one which is not counted yet
+	registry_impl_t *registry_impl = registry->impl;
+	if (registry_impl->timers_size <= registry->agents_count) {
+		int new_size = registry->agents_size > registry->agents_count ? registry->agents_size
+		                                                             : registry->agents_count + 1;
+		conn_impl_t **new_timers =
+		    realloc(registry_impl->timers, new_size * sizeof(conn_impl_t *));
+		if (!new_timers) {
+			JLOG_FATAL("Memory allocation failed for timers");
+			free(conn_impl);
+			return -1;
+		}
+		registry_impl->timers = new_timers;
+		registry_impl->timers_size = new_size;
+	}
+
 	conn_impl->registry = registry;
+	conn_impl->agent = agent;
+	conn_impl->timer_index = -1;
 	agent->conn_impl = conn_impl;
+	timer_add(registry_impl, conn_impl);
 	return 0;
 }
 
@@ -968,6 +1176,7 @@ void conn_mux_cleanup(juice_agent_t *agent) {
 	mutex_lock(&registry->mutex);
 	registry_impl_t *registry_impl = registry->impl;
 	remove_map_entries(registry_impl, agent);
+	timer_remove(registry_impl, conn_impl);
 	pending_request_t *request = registry_impl->pending_head;
 	while (request) {
 		pending_request_t *next = request->next;
@@ -1016,17 +1225,198 @@ int conn_mux_interrupt(juice_agent_t *agent) {
 	conn_registry_t *registry = conn_impl->registry;
 
 	mutex_lock(&registry->mutex);
-	conn_impl->next_timestamp = current_timestamp();
+	set_next_timestamp(conn_impl, current_timestamp());
 	mutex_unlock(&registry->mutex);
 
 	return conn_mux_interrupt_registry(registry);
 }
+
+#ifdef __linux__
+// Never modify a shared socket's traffic class between sends. Linux uses
+// IP_TOS for IPv4, including destinations mapped onto a dual-stack socket.
+static int mux_send_datagram(socket_t sock, const char *data, size_t size,
+                             const addr_record_t *to, int ds) {
+	const struct sockaddr_in6 *v6 = (const struct sockaddr_in6 *)&to->addr;
+	const bool ipv6 = to->addr.ss_family == AF_INET6 && !IN6_IS_ADDR_V4MAPPED(&v6->sin6_addr);
+	struct iovec iov = {.iov_base = (void *)data, .iov_len = size};
+	union {
+		struct cmsghdr align;
+		unsigned char bytes[CMSG_SPACE(sizeof(int))];
+	} control = {0};
+	struct msghdr msg = {0};
+	msg.msg_name = (void *)&to->addr;
+	msg.msg_namelen = to->len;
+	msg.msg_iov = &iov;
+	msg.msg_iovlen = 1;
+	if (ds != 0) {
+		msg.msg_control = control.bytes;
+		msg.msg_controllen = sizeof(control.bytes);
+		struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+		c->cmsg_level = ipv6 ? IPPROTO_IPV6 : IPPROTO_IP;
+		c->cmsg_type = ipv6 ? IPV6_TCLASS : IP_TOS;
+		c->cmsg_len = CMSG_LEN(sizeof(ds));
+		memcpy(CMSG_DATA(c), &ds, sizeof(ds));
+	}
+	return (int)sendmsg(sock, &msg, 0);
+}
+
+// Both FIFOs have monotonic deadlines. Requires send_mutex.
+static send_queue_t *mux_oldest_queue(registry_impl_t *impl) {
+	if (!impl->checks.head)
+		return &impl->data;
+	if (!impl->data.head || impl->checks.head->deadline <= impl->data.head->deadline)
+		return &impl->checks;
+	return &impl->data;
+}
+
+// Charge the allocation, including the header, even for empty or tiny datagrams.
+static bool mux_queue_datagram(registry_impl_t *impl, const char *data, size_t size,
+                               const addr_record_t *to, int ds, bool check) {
+	if (impl->wake_fd < 0 || size > SEND_QUEUE_BYTES - sizeof(queued_datagram_t))
+		return false;
+	size_t bytes = sizeof(queued_datagram_t) + size;
+	if (impl->checks.bytes + impl->data.bytes + bytes > SEND_QUEUE_BYTES ||
+	    (!check && impl->data.bytes + bytes > SEND_QUEUE_BYTES - SEND_CHECK_RESERVE))
+		return false;
+	queued_datagram_t *datagram = malloc(bytes);
+	if (!datagram)
+		return false;
+	datagram->to = *to;
+	datagram->deadline = current_timestamp() + SEND_WAIT_MS;
+	datagram->ds = ds;
+	datagram->size = size;
+	memcpy(datagram->data, data, size);
+
+	bool started = !impl->checks.head && !impl->data.head;
+	send_queue_t *queue = check ? &impl->checks : &impl->data;
+	datagram->next = NULL;
+	if (queue->tail)
+		queue->tail->next = datagram;
+	else
+		queue->head = datagram;
+	queue->tail = datagram;
+	queue->bytes += bytes;
+	if (started) {
+		atomic_store_explicit(&impl->send_deadline, datagram->deadline, memory_order_release);
+		uint64_t one = 1;
+		while (write(impl->wake_fd, &one, sizeof(one)) < 0 && errno == EINTR) {}
+	}
+	return true;
+}
+
+// Requires send_mutex. Drops the oldest head if it waited too long, or else sends the first check, or
+// the first data when no check waits. A head is only unlinked once sent, under the lock, so nobody sends
+// it twice or overtakes it. Returns 1 after a step, 0 when there is none to take, -1 when the buffer is full.
+static int mux_drain_step(registry_impl_t *impl, bool writable, int *dropped) {
+	send_queue_t *queue = mux_oldest_queue(impl);
+	if (!queue->head)
+		return 0;
+	if (queue->head->deadline <= current_timestamp()) {
+		++*dropped;
+	} else {
+		if (!writable)
+			return 0;
+		if (impl->checks.head)
+			queue = &impl->checks;
+		queued_datagram_t *datagram = queue->head;
+		if (mux_send_datagram(impl->sock, datagram->data, datagram->size, &datagram->to,
+		                      datagram->ds) < 0) {
+			int err = sockerrno;
+			if (err == SEAGAIN || err == SEWOULDBLOCK) {
+				atomic_store_explicit(&impl->send_full, true, memory_order_relaxed);
+				return -1;
+			}
+			JLOG_WARN("Send failed, errno=%d", err);
+		}
+	}
+	mux_pop_datagram(queue);
+	queued_datagram_t *oldest = mux_oldest_queue(impl)->head;
+	atomic_store_explicit(&impl->send_deadline, oldest ? oldest->deadline : 0, memory_order_release);
+	return 1;
+}
+
+// The mux thread drains what senders left once poll reports the buffer half free, and drops what waited
+// too long even if it never does. Every step counts, so even a queue full of expired data yields to
+// receiving and ICE timers.
+static void mux_flush_queue(registry_impl_t *impl, bool writable) {
+	if (writable)
+		atomic_store_explicit(&impl->send_full, false, memory_order_relaxed);
+	int dropped = 0;
+	for (int i = 0; i < SEND_FLUSH_LIMIT; ++i) {
+		mutex_lock(&impl->send_mutex);
+		int ret = mux_drain_step(impl, writable, &dropped);
+		mutex_unlock(&impl->send_mutex);
+		if (ret <= 0)
+			break;
+	}
+	if (dropped > 0)
+		JLOG_INFO("Dropped %d datagrams that found no room in the send buffer for %d ms", dropped,
+		          SEND_WAIT_MS);
+}
+#endif
 
 int conn_mux_send(juice_agent_t *agent, const addr_record_t *dst, const char *data, size_t size,
                   int ds) {
 	conn_impl_t *conn_impl = agent->conn_impl;
 	registry_impl_t *registry_impl = conn_impl->registry->impl;
 
+#ifdef __linux__
+	// Parallel senders can fill the socket's send buffer. A refused datagram is queued for the mux
+	// thread rather than waited on, as callers hold locks every connection needs: libdatachannel's
+	// SCTP instance registry, its SCTP write and DTLS mutexes, and the registry lock for checks.
+	addr_record_t relay;
+	const addr_record_t *to = dst;
+	mutex_lock(&registry_impl->send_mutex);
+	if (registry_impl->proxy) {
+		to = mux_proxy_route(registry_impl->proxy, dst, data, size);
+		if (to && to != dst) {
+			relay = *to;
+			to = &relay;
+		}
+	}
+	if (!to) {
+		mutex_unlock(&registry_impl->send_mutex);
+		return (int)size; // no relay route
+	}
+
+	// Checks can bypass queued data, but never an earlier queued check.
+	const bool check = is_stun_datagram(data, size);
+	int ret, err;
+	if (registry_impl->checks.head || (!check && registry_impl->data.head)) {
+		bool queued = mux_queue_datagram(registry_impl, data, size, to, ds, check);
+		// While the buffer has room, the backlog drains at the rate of every sender, not only the mux's
+		if (!atomic_load_explicit(&registry_impl->send_full, memory_order_relaxed)) {
+			int dropped = 0;
+			for (int i = 0; i < SEND_DRAIN_LIMIT && mux_drain_step(registry_impl, true, &dropped) > 0; ++i) {
+			}
+			if (!queued)
+				queued = mux_queue_datagram(registry_impl, data, size, to, ds, check);
+		}
+		mutex_unlock(&registry_impl->send_mutex);
+		ret = queued ? (int)size : -1;
+		err = queued ? 0 : SEAGAIN;
+	} else {
+		// Give the mux time to drain bursts of checks and acknowledgments. This
+		// hint never changes socket ownership or the lifetime of a route.
+		bool draining = atomic_load_explicit(&registry_impl->draining, memory_order_relaxed);
+		if (!draining)
+			mutex_unlock(&registry_impl->send_mutex);
+		ret = mux_send_datagram(registry_impl->sock, data, size, to, ds);
+		err = ret < 0 ? sockerrno : 0;
+		if (err == SEAGAIN || err == SEWOULDBLOCK) {
+			atomic_store_explicit(&registry_impl->send_full, true, memory_order_relaxed);
+			if (!draining)
+				mutex_lock(&registry_impl->send_mutex);
+			if (mux_queue_datagram(registry_impl, data, size, to, ds, check)) {
+				ret = (int)size;
+				err = 0;
+			}
+			mutex_unlock(&registry_impl->send_mutex);
+		} else if (draining) {
+			mutex_unlock(&registry_impl->send_mutex);
+		}
+	}
+#else
 	mutex_lock(&registry_impl->send_mutex);
 
 	if (registry_impl->send_ds >= 0 && registry_impl->send_ds != ds) {
@@ -1047,17 +1437,19 @@ int conn_mux_send(juice_agent_t *agent, const addr_record_t *dst, const char *da
 		return (int)size; // lost, as far as the agent can tell
 	}
 	int ret = udp_sendto(registry_impl->sock, data, size, to);
+	int err = ret < 0 ? sockerrno : 0;
+	mutex_unlock(&registry_impl->send_mutex);
+#endif
 	if (ret < 0) {
-		ret = -sockerrno;
-		if (sockerrno == SEAGAIN || sockerrno == SEWOULDBLOCK)
+		ret = -err;
+		if (err == SEAGAIN || err == SEWOULDBLOCK)
 			JLOG_INFO("Send failed, buffer is full");
-		else if (sockerrno == SEMSGSIZE)
+		else if (err == SEMSGSIZE)
 			JLOG_WARN("Send failed, datagram is too large");
 		else
-			JLOG_WARN("Send failed, errno=%d", sockerrno);
+			JLOG_WARN("Send failed, errno=%d", err);
 	}
 
-	mutex_unlock(&registry_impl->send_mutex);
 	return ret;
 }
 

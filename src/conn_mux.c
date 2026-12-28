@@ -39,8 +39,11 @@
 #define SEND_WAIT_MS 100                    // how long a refused datagram waits for room in the send buffer
 #define SEND_QUEUE_BYTES (4 * 1024 * 1024) // refused datagrams the mux holds at once
 #define SEND_CHECK_BYTES (512 * 1024)      // the share of it for STUN, data gets the rest
-#define SEND_FLUSH_LIMIT 64                // includes expired datagrams and failed sends
-#define SEND_DRAIN_LIMIT 4                 // what a sender handles after queueing, counted the same way
+#define SEND_FLUSH_BATCH 64                // datagrams per sendmmsg
+#define SEND_FLUSH_LIMIT 1024              // what the mux thread sends per pass, failed sends included
+#define SEND_FLUSH_TIME_LIMIT_MS 2         // and how long it keeps at it
+#define SEND_EXPIRE_LIMIT 2048             // expired datagrams it drops per pass
+#define SEND_DRAIN_LIMIT 4                 // what a sender handles after queueing, expired ones included
 #define RECV_BATCH_SIZE 64                 // datagrams per recvmmsg
 #define RECV_LIMIT 1024                    // datagrams per pass, so timers and new agents still get a turn
 #define DRAIN_ENTER_THRESHOLD 128          // datagrams in one pass before senders take turns
@@ -164,6 +167,17 @@ typedef struct registry_impl {
 	// Under send_mutex
 	send_queue_t checks, data;
 	bool data_turn; // whether data goes next when both wait
+	// Whether the mux thread is sending a batch it took off that queue, without send_mutex. Until
+	// it is done nobody else sends from the queues, or past them.
+	bool checks_inflight, data_inflight;
+
+	_Atomic(uint64_t) send_refused;    // datagrams the buffer refused a sender
+	_Atomic(uint64_t) send_queued;     // datagrams the queues took
+	_Atomic(uint64_t) send_retried;    // queued datagrams sent later
+	_Atomic(uint64_t) send_expired;    // queued datagrams dropped after SEND_WAIT_MS
+	_Atomic(uint64_t) send_overflowed; // datagrams dropped as the queues were full
+	timestamp_t send_report_at;        // mux thread only, like send_reported
+	uint64_t send_reported;
 
 	// Only the mux thread uses these
 	char *rx_buf; // RECV_BATCH_SIZE buffers of BUFFER_SIZE
@@ -468,6 +482,7 @@ void conn_mux_fail(conn_registry_t *registry);
 int conn_mux_run(conn_registry_t *registry);
 #ifdef __linux__
 static void mux_flush_queue(registry_impl_t *impl, bool writable);
+static void mux_report_queue(registry_impl_t *impl);
 #endif
 
 static thread_return_t THREAD_CALL conn_mux_thread_entry(void *arg) {
@@ -525,6 +540,11 @@ int conn_mux_registry_init(conn_registry_t *registry, udp_socket_config_t *confi
 	atomic_init(&registry_impl->send_deadline, 0);
 	atomic_init(&registry_impl->send_full, false);
 	atomic_init(&registry_impl->atomic_proxy, NULL);
+	atomic_init(&registry_impl->send_refused, 0);
+	atomic_init(&registry_impl->send_queued, 0);
+	atomic_init(&registry_impl->send_retried, 0);
+	atomic_init(&registry_impl->send_expired, 0);
+	atomic_init(&registry_impl->send_overflowed, 0);
 	pthread_rwlock_init(&registry_impl->proxy_rwlock, NULL);
 	registry_impl->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
 	if (registry_impl->wake_fd < 0)
@@ -1242,6 +1262,7 @@ int conn_mux_process(conn_registry_t *registry, struct pollfd *pfd) {
 	}
 	if (atomic_load_explicit(&impl->send_deadline, memory_order_acquire))
 		mux_flush_queue(impl, pfd->revents & POLLOUT);
+	mux_report_queue(impl);
 #endif
 	dispatch_pending(registry);
 	return 0;
@@ -1424,31 +1445,42 @@ int conn_mux_interrupt(juice_agent_t *agent) {
 }
 
 #ifdef __linux__
+typedef union mux_control {
+	struct cmsghdr align;
+	unsigned char bytes[CMSG_SPACE(sizeof(int))];
+} mux_control_t;
+
 // Never modify a shared socket's traffic class between sends. Linux uses
 // IP_TOS for IPv4, including destinations mapped onto a dual-stack socket.
-static int mux_send_datagram(socket_t sock, const char *data, size_t size,
-                             const addr_record_t *to, int ds) {
-	const struct sockaddr_in6 *v6 = (const struct sockaddr_in6 *)&to->addr;
-	const bool ipv6 = to->addr.ss_family == AF_INET6 && !IN6_IS_ADDR_V4MAPPED(&v6->sin6_addr);
-	struct iovec iov = {.iov_base = (void *)data, .iov_len = size};
-	union {
-		struct cmsghdr align;
-		unsigned char bytes[CMSG_SPACE(sizeof(int))];
-	} control = {0};
-	struct msghdr msg = {0};
-	msg.msg_name = (void *)&to->addr;
-	msg.msg_namelen = to->len;
-	msg.msg_iov = &iov;
-	msg.msg_iovlen = 1;
+static void mux_prepare_message(struct msghdr *msg, struct iovec *iov, mux_control_t *control,
+                                const char *data, size_t size, const addr_record_t *to, int ds) {
+	iov->iov_base = (void *)data;
+	iov->iov_len = size;
+	memset(msg, 0, sizeof(*msg));
+	msg->msg_name = (void *)&to->addr;
+	msg->msg_namelen = to->len;
+	msg->msg_iov = iov;
+	msg->msg_iovlen = 1;
 	if (ds != 0) {
-		msg.msg_control = control.bytes;
-		msg.msg_controllen = sizeof(control.bytes);
-		struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+		const struct sockaddr_in6 *v6 = (const struct sockaddr_in6 *)&to->addr;
+		const bool ipv6 = to->addr.ss_family == AF_INET6 && !IN6_IS_ADDR_V4MAPPED(&v6->sin6_addr);
+		memset(control, 0, sizeof(*control));
+		msg->msg_control = control->bytes;
+		msg->msg_controllen = sizeof(control->bytes);
+		struct cmsghdr *c = CMSG_FIRSTHDR(msg);
 		c->cmsg_level = ipv6 ? IPPROTO_IPV6 : IPPROTO_IP;
 		c->cmsg_type = ipv6 ? IPV6_TCLASS : IP_TOS;
 		c->cmsg_len = CMSG_LEN(sizeof(ds));
 		memcpy(CMSG_DATA(c), &ds, sizeof(ds));
 	}
+}
+
+static int mux_send_datagram(socket_t sock, const char *data, size_t size,
+                             const addr_record_t *to, int ds) {
+	struct msghdr msg;
+	struct iovec iov;
+	mux_control_t control;
+	mux_prepare_message(&msg, &iov, &control, data, size, to, ds);
 	return (int)sendmsg(sock, &msg, 0);
 }
 
@@ -1487,8 +1519,11 @@ static bool mux_queue_datagram(registry_impl_t *impl, queued_datagram_t *datagra
 	    queue->bytes + bytes > (check ? SEND_CHECK_BYTES : SEND_QUEUE_BYTES - SEND_CHECK_BYTES))
 		return false;
 	datagram->deadline = current_timestamp() + SEND_WAIT_MS;
+	atomic_fetch_add_explicit(&impl->send_queued, 1, memory_order_relaxed);
 
-	bool started = !impl->checks.head && !impl->data.head;
+	// Otherwise the mux thread already has a deadline, and looks again after its batch
+	bool started = !impl->checks.head && !impl->data.head && !impl->checks_inflight &&
+	               !impl->data_inflight;
 	datagram->next = NULL;
 	if (queue->tail)
 		queue->tail->next = datagram;
@@ -1514,11 +1549,15 @@ static void mux_wake_queue(registry_impl_t *impl) {
 // none to take, -1 when the buffer is full.
 static int mux_drain_step(registry_impl_t *impl, bool writable, int *dropped,
                           queued_datagram_t **done) {
+	// The mux thread is sending the datagrams before these
+	if (impl->checks_inflight || impl->data_inflight)
+		return 0;
 	send_queue_t *queue = mux_oldest_queue(impl);
 	if (!queue->head)
 		return 0;
 	if (queue->head->deadline <= current_timestamp()) {
 		++*dropped;
+		atomic_fetch_add_explicit(&impl->send_expired, 1, memory_order_relaxed);
 	} else {
 		if (!writable)
 			return 0;
@@ -1533,6 +1572,8 @@ static int mux_drain_step(registry_impl_t *impl, bool writable, int *dropped,
 				return -1;
 			}
 			JLOG_WARN("Send failed, errno=%d", err);
+		} else {
+			atomic_fetch_add_explicit(&impl->send_retried, 1, memory_order_relaxed);
 		}
 		impl->data_turn = check;
 	}
@@ -1544,25 +1585,183 @@ static int mux_drain_step(registry_impl_t *impl, bool writable, int *dropped,
 	return 1;
 }
 
+// Requires send_mutex. Unlinks up to SEND_EXPIRE_LIMIT heads that waited too long onto expired.
+static int mux_expire_heads(registry_impl_t *impl, timestamp_t now, queued_datagram_t **expired) {
+	int dropped = 0;
+	send_queue_t *queues[2] = {&impl->checks, &impl->data};
+	for (int i = 0; i < 2; ++i) {
+		send_queue_t *queue = queues[i];
+		while (dropped < SEND_EXPIRE_LIMIT && queue->head && queue->head->deadline <= now) {
+			queued_datagram_t *datagram = mux_unlink_head(queue);
+			datagram->next = *expired;
+			*expired = datagram;
+			++dropped;
+		}
+	}
+	queued_datagram_t *oldest = mux_oldest_queue(impl)->head;
+	atomic_store_explicit(&impl->send_deadline, oldest ? oldest->deadline : 0, memory_order_release);
+	return dropped;
+}
+
+typedef struct send_batch {
+	queued_datagram_t *datagrams[SEND_FLUSH_BATCH];
+	bool checks[SEND_FLUSH_BATCH]; // whether each came from the checks
+	int count;
+} send_batch_t;
+
+// Requires send_mutex. Takes up to max heads for one sendmmsg, checks and data in turn as
+// mux_drain_step takes them. They stay counted in their queue's bytes, and in flight so nobody
+// sends past them, until mux_return_batch.
+static void mux_take_batch(registry_impl_t *impl, send_batch_t *batch, int max) {
+	batch->count = 0;
+	while (batch->count < max) {
+		bool check = impl->checks.head && !(impl->data_turn && impl->data.head);
+		send_queue_t *queue = check ? &impl->checks : &impl->data;
+		queued_datagram_t *datagram = queue->head;
+		if (!datagram)
+			break;
+		queue->head = datagram->next;
+		if (!queue->head)
+			queue->tail = NULL;
+		datagram->next = NULL;
+		batch->datagrams[batch->count] = datagram;
+		batch->checks[batch->count] = check;
+		++batch->count;
+		impl->data_turn = check;
+		if (check)
+			impl->checks_inflight = true;
+		else
+			impl->data_inflight = true;
+	}
+}
+
+// Sends a batch without send_mutex, stopping at the first datagram the buffer refuses. Returns how
+// many are done with, sent or failed for good, and counts the sent ones in sent.
+static int mux_send_batch(registry_impl_t *impl, const send_batch_t *batch, int *sent) {
+	struct mmsghdr messages[SEND_FLUSH_BATCH];
+	struct iovec iovs[SEND_FLUSH_BATCH];
+	mux_control_t controls[SEND_FLUSH_BATCH];
+	for (int i = 0; i < batch->count; ++i) {
+		const queued_datagram_t *datagram = batch->datagrams[i];
+		mux_prepare_message(&messages[i].msg_hdr, iovs + i, controls + i, datagram->data,
+		                    datagram->size, &datagram->to, datagram->ds);
+		messages[i].msg_len = 0;
+	}
+
+	int done = 0;
+	while (done < batch->count) {
+		int n = sendmmsg(impl->sock, messages + done, (unsigned int)(batch->count - done), 0);
+		if (n > 0) {
+			done += n;
+			*sent += n;
+			continue;
+		}
+		int err = sockerrno;
+		if (n == 0 || err == SEAGAIN || err == SEWOULDBLOCK) {
+			atomic_store_explicit(&impl->send_full, true, memory_order_relaxed);
+			break;
+		}
+		if (err == SEINTR)
+			continue;
+		// The first datagram failed for good, so drop it like a single send would
+		JLOG_WARN("Send failed, errno=%d", err);
+		++done;
+	}
+	return done;
+}
+
+// Requires send_mutex. Releases the bytes of the first done datagrams, puts the rest back at the
+// heads of their queues in order, with the turn as it was before them, and ends the flight.
+static void mux_return_batch(registry_impl_t *impl, const send_batch_t *batch, int done) {
+	for (int i = 0; i < done; ++i) {
+		const queued_datagram_t *datagram = batch->datagrams[i];
+		send_queue_t *queue = batch->checks[i] ? &impl->checks : &impl->data;
+		queue->bytes -= sizeof(*datagram) + datagram->size;
+	}
+	for (int i = batch->count - 1; i >= done; --i) {
+		queued_datagram_t *datagram = batch->datagrams[i];
+		send_queue_t *queue = batch->checks[i] ? &impl->checks : &impl->data;
+		datagram->next = queue->head;
+		queue->head = datagram;
+		if (!queue->tail)
+			queue->tail = datagram;
+	}
+	if (done < batch->count)
+		impl->data_turn = !batch->checks[done];
+	impl->checks_inflight = false;
+	impl->data_inflight = false;
+	queued_datagram_t *oldest = mux_oldest_queue(impl)->head;
+	atomic_store_explicit(&impl->send_deadline, oldest ? oldest->deadline : 0, memory_order_release);
+}
+
 // The mux thread drains what senders left once poll reports the buffer half free, and drops what waited
-// too long even if it never does. Every step counts, so even a queue full of expired data yields to
-// receiving and ICE timers.
+// too long even if it never does. It sends in batches without send_mutex, and stops after
+// SEND_FLUSH_LIMIT datagrams or SEND_FLUSH_TIME_LIMIT_MS, so receiving and ICE timers get their turn.
 static void mux_flush_queue(registry_impl_t *impl, bool writable) {
 	if (writable)
 		atomic_store_explicit(&impl->send_full, false, memory_order_relaxed);
-	int dropped = 0;
-	for (int i = 0; i < SEND_FLUSH_LIMIT; ++i) {
-		queued_datagram_t *done = NULL;
-		mutex_lock(&impl->send_mutex);
-		int ret = mux_drain_step(impl, writable, &dropped, &done);
-		mutex_unlock(&impl->send_mutex);
-		mux_free_list(done);
-		if (ret <= 0)
-			break;
-	}
-	if (dropped > 0)
+
+	timestamp_t start = current_timestamp();
+	queued_datagram_t *expired = NULL;
+	mutex_lock(&impl->send_mutex);
+	int dropped = mux_expire_heads(impl, start, &expired);
+	bool waiting = impl->checks.head || impl->data.head;
+	mutex_unlock(&impl->send_mutex);
+	mux_free_list(expired);
+	if (dropped > 0) {
+		atomic_fetch_add_explicit(&impl->send_expired, (uint64_t)dropped, memory_order_relaxed);
 		JLOG_INFO("Dropped %d datagrams that found no room in the send buffer for %d ms", dropped,
 		          SEND_WAIT_MS);
+	}
+	if (!writable || !waiting || dropped >= SEND_EXPIRE_LIMIT)
+		return;
+
+	int flushed = 0;
+	int sent = 0;
+	send_batch_t batch;
+	while (waiting && flushed < SEND_FLUSH_LIMIT &&
+	       current_timestamp() - start < SEND_FLUSH_TIME_LIMIT_MS) {
+		mutex_lock(&impl->send_mutex);
+		mux_take_batch(impl, &batch,
+		               SEND_FLUSH_LIMIT - flushed < SEND_FLUSH_BATCH ? SEND_FLUSH_LIMIT - flushed
+		                                                             : SEND_FLUSH_BATCH);
+		mutex_unlock(&impl->send_mutex);
+		if (batch.count == 0)
+			break;
+
+		int done = mux_send_batch(impl, &batch, &sent);
+		mutex_lock(&impl->send_mutex);
+		mux_return_batch(impl, &batch, done);
+		waiting = impl->checks.head || impl->data.head;
+		mutex_unlock(&impl->send_mutex);
+		for (int i = 0; i < done; ++i)
+			free(batch.datagrams[i]);
+		flushed += done;
+		if (done < batch.count)
+			break; // the buffer is full again
+	}
+	if (sent > 0)
+		atomic_fetch_add_explicit(&impl->send_retried, (uint64_t)sent, memory_order_relaxed);
+}
+
+// Logs the send counters every 10 seconds, while anything new got queued or dropped
+static void mux_report_queue(registry_impl_t *impl) {
+	timestamp_t now = current_timestamp();
+	if (now < impl->send_report_at)
+		return;
+	impl->send_report_at = now + 10000;
+	uint64_t refused = atomic_load_explicit(&impl->send_refused, memory_order_relaxed);
+	uint64_t queued = atomic_load_explicit(&impl->send_queued, memory_order_relaxed);
+	uint64_t retried = atomic_load_explicit(&impl->send_retried, memory_order_relaxed);
+	uint64_t expired = atomic_load_explicit(&impl->send_expired, memory_order_relaxed);
+	uint64_t overflowed = atomic_load_explicit(&impl->send_overflowed, memory_order_relaxed);
+	if (queued + overflowed == impl->send_reported)
+		return;
+	impl->send_reported = queued + overflowed;
+	JLOG_INFO("Send buffer since start: %llu refused, %llu queued, %llu retried, %llu expired, "
+	          "%llu dropped as the queues were full",
+	          (unsigned long long)refused, (unsigned long long)queued, (unsigned long long)retried,
+	          (unsigned long long)expired, (unsigned long long)overflowed);
 }
 #endif
 
@@ -1604,7 +1803,8 @@ int conn_mux_send(juice_agent_t *agent, const addr_record_t *dst, const char *da
 	if (queues) {
 		datagram = mux_new_datagram(data, size, to, ds);
 		mutex_lock(&registry_impl->send_mutex);
-		queues = registry_impl->checks.head || (!check && registry_impl->data.head);
+		queues = registry_impl->checks.head || registry_impl->checks_inflight ||
+		         (!check && (registry_impl->data.head || registry_impl->data_inflight));
 		if (!queues)
 			mutex_unlock(&registry_impl->send_mutex);
 	}
@@ -1633,6 +1833,7 @@ int conn_mux_send(juice_agent_t *agent, const addr_record_t *dst, const char *da
 		err = ret < 0 ? sockerrno : 0;
 		if (err == SEAGAIN || err == SEWOULDBLOCK) {
 			atomic_store_explicit(&registry_impl->send_full, true, memory_order_relaxed);
+			atomic_fetch_add_explicit(&registry_impl->send_refused, 1, memory_order_relaxed);
 			if (!datagram)
 				datagram = mux_new_datagram(data, size, to, ds);
 			if (!draining)
@@ -1651,6 +1852,9 @@ int conn_mux_send(juice_agent_t *agent, const addr_record_t *dst, const char *da
 		mux_wake_queue(registry_impl);
 	if (!queued)
 		free(datagram);
+	// Refused, and the queues had no room for it either
+	if (ret < 0 && (err == SEAGAIN || err == SEWOULDBLOCK))
+		atomic_fetch_add_explicit(&registry_impl->send_overflowed, 1, memory_order_relaxed);
 #else
 	mutex_lock(&registry_impl->send_mutex);
 
@@ -1862,8 +2066,22 @@ int conn_mux_reject_request(conn_registry_t *registry, uint64_t id) {
 
 void conn_mux_get_stats(conn_registry_t *registry, juice_mux_stats_t *stats) {
 	registry_impl_t *impl = registry->impl;
-	*stats = (juice_mux_stats_t){impl->received, impl->rejected, registry->agents_count,
-		impl->map_count, impl->pending_count, impl->notifications, impl->duplicates};
+	*stats = (juice_mux_stats_t){
+	    .received = impl->received,
+	    .rejected = impl->rejected,
+	    .agents = registry->agents_count,
+	    .mapped_tuples = impl->map_count,
+	    .pending = impl->pending_count,
+	    .notifications = impl->notifications,
+	    .duplicates = impl->duplicates,
+	};
+#ifdef __linux__
+	stats->send_refused = atomic_load_explicit(&impl->send_refused, memory_order_relaxed);
+	stats->send_queued = atomic_load_explicit(&impl->send_queued, memory_order_relaxed);
+	stats->send_retried = atomic_load_explicit(&impl->send_retried, memory_order_relaxed);
+	stats->send_expired = atomic_load_explicit(&impl->send_expired, memory_order_relaxed);
+	stats->send_overflowed = atomic_load_explicit(&impl->send_overflowed, memory_order_relaxed);
+#endif
 }
 
 int conn_mux_set_admission(conn_registry_t *registry, const juice_mux_admission_t *config) {
